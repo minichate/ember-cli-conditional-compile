@@ -1,182 +1,156 @@
 # ember-cli-conditional-compile
 
-![Build Status](https://github.com/minichate/ember-cli-conditional-compile/actions/workflows/ci.yml/badge.svg)
+Build-time conditional compilation and typed feature flags for modern **Vite + Embroider** Ember apps (Ember 6+).
 
-The goal of ember-cli-conditional-compile is to provide easy to use feature switches to Ember applications such that code that is hidden behind a disabled feature switch is not in the compiled code.
+Code and templates behind disabled feature flags are statically eliminated at build time and tree-shaken out of your production bundles.
 
-# Getting Started
+## Features
 
-This is an ember-cli addon, so all you need to do is
+- **Typed ESM flag imports** (`import { ENABLE_FOO } from 'ember-cli-conditional-compile/flags'` or `'virtual:feature-flags'`) with auto-generated `.d.ts` declarations.
+- **Zero-overhead dead-code elimination & tree-shaking** via Vite/Rollup and an optional Babel plugin.
+- **Glimmer template AST transform** supporting:
+  - Modern strict-mode `.gjs` / `.gts` static folding (`{{#if ENABLE_FOO}}`, `{{#unless ENABLE_FOO}}`, `{{if ENABLE_FOO ...}}`, `(if ENABLE_FOO ...)`).
+  - Legacy `.hbs` block and inline helpers (`{{#if-flag ENABLE_FOO}}`, `{{#unless-flag ENABLE_FOO}}`, `{{#if-flag-ENABLE_FOO}}`, `{{#unless-flag-ENABLE_FOO}}`).
+- **Hard file/directory exclusion (`includeDirByFlag`)** via Vite's resolver, with `'empty'` (stub out) or `'error'` (fail the build on accidental import) modes.
+- **Build-time validation** against unknown/misspelled flags, non-boolean values, and reassignments.
+- **Dev-server hot reload** when `config/feature-flags.{mjs,js,cjs}` changes.
+
+## Installation
 
 ```bash
-    ember install ember-cli-conditional-compile
+npm install -D ember-cli-conditional-compile
 ```
 
-# Compatibility
+## Quick Start
 
-Version 2.x targets Ember 3.x and beyond. It is tested against the latest ember release and the latest beta release (See [config/ember-try.js](config/ember-try.js) for the testing matrix)
+### 1. Define your flags (`config/feature-flags.mjs`)
 
-# Upgrading to 2.x
+```js
+export default function (environment) {
+  const isProd = environment === 'production';
 
-Our workaround around a broccoli pipeline bug in newer versions of ember-cli slightly changes the semantics of `includeDirByFlag`. Instead of a RegExp, you now need to specify a Glob-style pattern.
-
-# Usage
-
-To actually use the feature switches you'll need to add some configuration in your `environment.js` file. For example, lets pretend you want to have two feature switches; `ENABLE_FOO` and `ENABLE_BAR`:
-
-```javascript
-var ENV = {
-  // other settings ...
-
-  featureFlags: {
-    ENABLE_FOO: true,
-    ENABLE_BAR: true,
-  },
-  includeDirByFlag: {
-    ENABLE_FOO: ["pods/foos/**", "pods/foo/**"],
-    ENABLE_BAR: [],
-  },
-};
-
-// other environments ...
-
-if (environment === "production") {
-  ENV.featureFlags.ENABLE_FOO = false;
-}
-```
-
-Alternatively, you can define your feature flags in `config/feature-flags.js` looking like this:
-
-```javascript
-module.exports = function (environment) {
-  const GLOBAL_FLAGS = {
+  return {
     featureFlags: {
-      ENABLE_FOO: true,
-      ENABLE_BAR: true,
+      ENABLE_NEW_DASHBOARD: !isProd,
+      ENABLE_BETA_EXPERIMENTS: environment === 'beta',
     },
     includeDirByFlag: {
-      ENABLE_FOO: [/pods\/foos/, /pods\/foo/],
-      ENABLE_BAR: [],
+      ENABLE_NEW_DASHBOARD: ['app/components/new-dashboard/**'],
     },
   };
+}
+```
 
-  if (environment === "production") {
-    GLOBAL_FLAGS.featureFlags.ENABLE_FOO = false;
-  }
+Set `FEATURE_FLAGS_ENV=beta` (or `EMBER_ENV`) to target custom environments beyond Vite's `development` / `production` modes.
 
-  return GLOBAL_FLAGS;
+### 2. Add the Vite plugin (`vite.config.mjs`)
+
+```js
+import { defineConfig } from 'vite';
+import { ember, classicEmberSupport } from '@embroider/vite';
+import { babel } from '@rollup/plugin-babel';
+import { conditionalCompile } from 'ember-cli-conditional-compile/vite';
+
+export default defineConfig({
+  plugins: [
+    conditionalCompile({
+      // Auto-loads config/feature-flags.{mjs,js,cjs} by default
+      // dts: 'types/feature-flags.d.ts', // true by default
+      // excludedFileBehavior: 'error',   // 'empty' (default) or 'error'
+    }),
+    classicEmberSupport(),
+    ember(),
+    babel({ babelHelpers: 'runtime', extensions: ['.gjs', '.gts', '.js', '.ts'] }),
+  ],
+});
+```
+
+### 3. Wire up the Babel + template transform (`babel.config.mjs`)
+
+```js
+import { buildConditionalCompile } from 'ember-cli-conditional-compile/babel';
+
+const cc = buildConditionalCompile();
+
+export default {
+  plugins: [
+    [
+      'babel-plugin-ember-template-compilation',
+      {
+        transforms: [cc.templateTransform],
+      },
+    ],
+    cc.babelPlugin,
+  ],
 };
 ```
 
-This has two advantages: It declutters `environment.js` a bit, especially if you have many flags, but also prevents your flag names from leaking into the application code under certain circumstances.
+## Usage
 
-We'll look at the two new options in more detail below, but for now we can see that by default both features are enabled, but in the `production` environment `ENABLE_FOO` is disabled, and related code under the `pods/foos` and `pods/foo` directories are excluded from compilation.
+### In JavaScript / TypeScript
 
-## ENV.featureFlags
+```ts
+import { ENABLE_NEW_DASHBOARD } from 'ember-cli-conditional-compile/flags';
+import { NewDashboard } from './new-dashboard';
 
-This setting sets up which flags will be available to actually switch use. A value of `true` means that the flag will be enabled, `false` means that it will not be.
-
-## ENV.includeDirByFlag
-
-Given a key which has been defined above, the value is an array of regexes of files/paths which will _only_ be included in the compiled product if the related feature flag is enabled. In the example above, in the development environment `ENABLE_FOO` is `true`, so the `pods/foo` and `pods/foos` paths will be included.
-
-However, since the flag is `false` in production, any code in those directories will not be compiled in.
-
-# How it works
-
-_ember-cli-conditional-compile_ adds itself to the Broccoli compile pipeline for your Ember application. Depending on which environment you're building it acts in two different ways:
-
-## Development and test environments
-
-Global variables are injected into the page which have the current state of the feature flags. For example:
-
-```javascript
-if (ENABLE_FOO) {
-  this.route("foo");
-  console.log("The feature ENABLE_FOO is enabled in this environment");
+if (ENABLE_NEW_DASHBOARD) {
+  // Eliminated & NewDashboard tree-shaken when ENABLE_NEW_DASHBOARD is false
+  mount(NewDashboard);
 }
 ```
 
-will be represented in development and test environments as:
+You can also import from `'virtual:feature-flags'` (both specifiers are supported out of the box).
 
-```javascript
-window.ENABLE_FOO = true;
+### In `.gjs` / `.gts` (strict-mode templates)
 
-if (ENABLE_FOO) {
-  this.route("foo");
-  console.log("The feature ENABLE_FOO is enabled in this environment");
-}
+```gjs
+import { ENABLE_NEW_DASHBOARD } from 'ember-cli-conditional-compile/flags';
+import NewDashboard from './new-dashboard';
+import LegacyDashboard from './legacy-dashboard';
+
+<template>
+  {{#if ENABLE_NEW_DASHBOARD}}
+    <NewDashboard />
+  {{else}}
+    <LegacyDashboard />
+  {{/if}}
+</template>
 ```
 
-In Handlebars/HTMLBars templates, you can also make use of the flags using the `if-flag` block helper:
+When `ENABLE_NEW_DASHBOARD` is `false`, the template compiles down to `<LegacyDashboard />` directly—`NewDashboard` is dropped from the template scope and tree-shaken out of the bundle.
+
+### In legacy `.hbs` templates
 
 ```hbs
-{{#if-flag ENABLE_FOO}}
-  <p>Foo is enabled! \o/</p>
+{{#if-flag ENABLE_NEW_DASHBOARD}}
+  <NewDashboard />
 {{else}}
-  <p>Foo is disabled</p>
+  <LegacyDashboard />
 {{/if-flag}}
 ```
 
-You can also use the `unless-flag` style block helper:
+`{{#unless-flag}}`, `{{#if-flag-NAME}}`, `{{#unless-flag-NAME}}`, and inline mustache/subexpression forms are also supported (disable with `legacyHelpers: false`).
 
-```hbs
-{{#unless-flag ENABLE_FOO}}
-  <p>Foo is disabled</p>
-{{else}}
-  <p>Foo is enabled! \o/</p>
-{{/unless-flag}}
-```
+## TypeScript Support
 
-## Production environment
+By default, the Vite plugin writes `types/feature-flags.d.ts` whenever your config is loaded or updated:
 
-We use UglifyJS's `global_defs` feature to replace the value of feature flags with their constant values. UglifyJS's dead code implementation then cleans up unreachable code and performs inlining, such that:
-
-```javascript
-if (ENABLE_FOO) {
-  this.route("foo");
-  console.log("The feature ENABLE_FOO is enabled in this environment");
+```ts
+declare module 'ember-cli-conditional-compile/flags' {
+  export const ENABLE_BETA_EXPERIMENTS: boolean;
+  export const ENABLE_NEW_DASHBOARD: boolean;
 }
 ```
 
-will be represented in the production environment as the following if `ENABLE_FOO` is configured to be `true`:
+Flags are intentionally typed as `boolean` so both branches type-check across all environments while still catching typos and unknown flags at compile time.
 
-```javascript
-this.route("foo");
-console.log("The feature ENABLE_FOO is enabled in this environment");
-```
+## Upgrading from v2.x
 
-or the following if `ENABLE_FOO` is configured to be `false`;
+1. **Broccoli → Vite**: Remove the v1 addon hooks and register `conditionalCompile()` in `vite.config.mjs` and `buildConditionalCompile()` in `babel.config.mjs`.
+2. **Global constants → Typed ESM imports**: Replace bare `if (ENABLE_FOO)` globals with `import { ENABLE_FOO } from 'ember-cli-conditional-compile/flags'`.
+3. **`config/environment.js` → `config/feature-flags.mjs`**: Move `featureFlags` / `includeDirByFlag` into `config/feature-flags.mjs` (or pass them inline to the Vite/Babel plugins). Existing `app/`-relative `includeDirByFlag` patterns like `pods/foo/**` continue to work.
+4. **Templates**: Existing `.hbs` `{{#if-flag}}` / `{{#unless-flag}}` helpers continue to work; in `.gjs`/`.gts` you can use standard `{{#if ENABLE_FOO}}` with an imported flag.
 
-```javascript
-// empty since the condition can never be satisfied!
-```
+## License
 
-Furthermore, if you use the HTMLBars helpers the AST transformations will shake
-out and remove impossible-to-reach sides of the condition:
-
-```hbs
-{{#if-flag ENABLE_FOO}}
-  <p>Foo is enabled</p>
-{{else}}
-  <p>This won't be reached, because ENABLE_FOO is true</p>
-{{/if-flag}}
-```
-
-will get transformed into:
-
-```hbs
-<p>Foo is enabled</p>
-```
-
-This is really handy, since it vastly cuts down on the amount of precompiled
-template code that your users need to download even though it'll never be
-executed!
-
-## Defining additional environments
-
-By defining `ENV.featureFlagsEnvironment` you can separate your feature flags by more than just test/development/production, for example to have a beta environment that is identical to production but has a couple more flags activated. This only works if you have your flags in `config.featureFlags` - The `environment` passed in into the wrapper function will be `ENV.featureFlagsEnvironment` if set.
-
-# Licence
-
-This library is lovingly brought to you by the FreshBooks developers. We've released it under the MIT license.
+MIT — originally created by the FreshBooks developers.
